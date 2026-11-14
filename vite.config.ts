@@ -32,6 +32,10 @@ export default defineConfig(() => {
           target: `http://localhost:${apiPort}`,
           changeOrigin: true,
         },
+        // The MCP endpoint and its OAuth sign-in for AI assistants (docs/MCP.md) live outside /api, at the addresses clients expect.
+        '/mcp': { target: `http://localhost:${apiPort}`, changeOrigin: true },
+        '/oauth': { target: `http://localhost:${apiPort}`, changeOrigin: true },
+        '/.well-known': { target: `http://localhost:${apiPort}`, changeOrigin: true },
       },
     },
   };

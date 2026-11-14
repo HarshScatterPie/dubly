@@ -69,6 +69,13 @@ export const COLLECTIONS = [
   // Each AI model's queue of turns and quota pause (aiPacing.ts), and each server process's heartbeat (instances.ts).
   'aiPace',
   'instances',
+  // AI assistants (Claude, ChatGPT, Gemini) connected over MCP with OAuth (oauth.ts): registered apps, sign-in requests waiting for
+  // consent, one-time codes, each person's connections, and their short-lived access tokens.
+  'oauthClients',
+  'oauthRequests',
+  'oauthCodes',
+  'oauthGrants',
+  'oauthAccessTokens',
 ] as const;
 export type CollectionName = (typeof COLLECTIONS)[number];
 
@@ -99,7 +106,11 @@ const INDEXES: Partial<Record<CollectionName, IndexDescription[]>> = {
     { key: { workspaceId: 1, email: 1 }, name: 'workspace_email' },
     { key: { uid: 1 }, name: 'uid' },
   ],
-  projects: [{ key: { workspaceId: 1, createdAt: -1 }, name: 'workspace_created' }],
+  projects: [
+    { key: { workspaceId: 1, createdAt: -1 }, name: 'workspace_created' },
+    // Dubs an AI assistant started, still on their way (autopilot.ts sweeps these); finished ones drop out of the index.
+    { key: { 'autopilot.stage': 1, 'autopilot.updatedAt': 1 }, name: 'autopilot_open', partialFilterExpression: { 'autopilot.open': true } },
+  ],
   projectSegments: [{ key: { projectId: 1 }, name: 'project' }],
   jobs: [
     { key: { settled: 1 }, name: 'settled' },
@@ -127,6 +138,22 @@ const INDEXES: Partial<Record<CollectionName, IndexDescription[]>> = {
   captionFailures: [{ key: { expireAt: 1 }, expireAfterSeconds: 0, name: 'ttl' }],
   // A server process's heartbeat (instances.ts); one that stopped without saying so expires by itself.
   instances: [{ key: { expireAt: 1 }, expireAfterSeconds: 0, name: 'ttl' }],
+  // Everything OAuth keeps lapses by itself: an app registered but never connected after a day, an unused one after months,
+  // a consent screen after minutes, a code after minutes, a connection a month after its last use, an access token after an hour.
+  oauthClients: [{ key: { expireAt: 1 }, expireAfterSeconds: 0, name: 'ttl' }],
+  oauthRequests: [{ key: { expireAt: 1 }, expireAfterSeconds: 0, name: 'ttl' }],
+  oauthCodes: [{ key: { expireAt: 1 }, expireAfterSeconds: 0, name: 'ttl' }],
+  oauthGrants: [
+    { key: { uid: 1 }, name: 'uid' },
+    { key: { refreshHash: 1 }, unique: true, name: 'refresh' },
+    { key: { previousRefreshHash: 1 }, name: 'previous_refresh', partialFilterExpression: { previousRefreshHash: { $type: 'string' } } },
+    { key: { expireAt: 1 }, expireAfterSeconds: 0, name: 'ttl' },
+  ],
+  oauthAccessTokens: [
+    { key: { grantId: 1 }, name: 'grant' },
+    { key: { uid: 1 }, name: 'uid' },
+    { key: { expireAt: 1 }, expireAfterSeconds: 0, name: 'ttl' },
+  ],
 };
 
 export async function ensureIndexes(): Promise<void> {

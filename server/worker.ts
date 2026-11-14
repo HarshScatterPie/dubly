@@ -14,6 +14,7 @@ import { freezeQueue, startDubDispatcher } from './lib/dubQueue';
 import { startCacheBus, stopCacheBus } from './lib/cacheBus';
 import { releaseChangeWaits } from './lib/changeWait';
 import { onceEvery } from './lib/leases';
+import { sweepAutopilots } from './lib/autopilot';
 import { limits } from './lib/limits';
 import { startInstanceHeartbeat, stopInstanceHeartbeat } from './lib/instances';
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
@@ -77,6 +78,15 @@ async function reconcile(reason: string): Promise<void> {
     });
   } catch (err) {
     console.error('[jobs] reconciliation failed', err);
+  }
+  try {
+    // Dubs an AI assistant asked for, moved on where their next step was lost to a restart (autopilot.ts).
+    await onceEvery('sweep-autopilots', RECONCILE_EVERY_MS - 5_000, async () => {
+      const swept = await sweepAutopilots();
+      if (swept) console.log(`[autopilot] ${reason}: looked at ${swept} waiting dub(s)`);
+    });
+  } catch (err) {
+    console.error('[autopilot] sweep failed', err);
   }
 }
 

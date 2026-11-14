@@ -219,9 +219,19 @@ export interface LanguageOutput {
   aiMarkId?: string;
 }
 
+/** A dub an AI assistant asked for over MCP, which the server carries through by itself. */
+export interface ProjectAutopilot {
+  stage: 'awaiting_upload' | 'importing' | 'analyzing' | 'translating' | 'dubbing' | 'done' | 'failed' | 'cancelled';
+  /** The assistant's own name for itself, such as Claude or ChatGPT. */
+  via: string;
+  languages: string[];
+  error?: { code: string; message: string };
+}
+
 export interface DubbingProject {
   id: string;
   title: string;
+  autopilot?: ProjectAutopilot;
   videoUrl: string;
   videoThumbnailUrl: string;
   videoFileName: string;

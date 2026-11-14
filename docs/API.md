@@ -84,6 +84,25 @@ Base path `/api`. Every endpoint except `/api/healthz`, `/api/auth/*` (sign-in s
 | GET | `/api/share/:token` | **Public** HTML watch page with the ScatterPie logo and a player like the studio's (captions, CC, speed, fullscreen). `404` unknown, `410` expired or turned off. Limited per IP. Its one inline script is allowed by a per-response CSP nonce |
 | GET | `/api/share/:token/captions.vtt` | **Public** WebVTT of the captions; `404` when the link has none |
 
+### AI assistants (MCP and OAuth)
+Outside `/api`, at the addresses MCP clients look for; details in [MCP.md](MCP.md). These answer in the OAuth shapes (`{ error, error_description }`), not the one above.
+
+| Method | Path | Notes |
+|---|---|---|
+| POST/GET/DELETE | `/mcp` | The MCP endpoint (Streamable HTTP, stateless; 2025 and 2026-07-28 protocols). `Authorization: Bearer <access token>`; without a valid one, `401` with `WWW-Authenticate: Bearer resource_metadata="…"`. `403` with the workspace codes above for an account that lost its workspace |
+| GET | `/.well-known/oauth-protected-resource`, `…/mcp` | RFC 9728 metadata |
+| GET | `/.well-known/oauth-authorization-server` | RFC 8414 metadata |
+| POST | `/oauth/register` | RFC 7591 dynamic registration → `201` |
+| GET | `/oauth/authorize` | Checks the request (PKCE S256 required) and sends the browser to the consent screen `/connect/<request>`, or back to the app with an error |
+| POST | `/oauth/token` | `authorization_code` and `refresh_token` grants (refresh tokens rotate) |
+| POST | `/oauth/revoke` | RFC 7009 |
+| GET | `/api/oauth/requests/:id` | Session. The consent screen's details (`clientName`, `redirectTo`, `redirectKind`, `account`, `workspace`); `404 REQUEST_EXPIRED` |
+| POST | `/api/oauth/requests/:id/decision` | Session. `{ allow }` → `{ redirectTo }`; `410 REQUEST_EXPIRED` once used or lapsed |
+| GET | `/api/oauth/connections` | Session. The caller's connected assistants |
+| DELETE | `/api/oauth/connections/:id` | Session. Disconnects one at once (`204`) |
+
+A project an assistant started carries `autopilot: { stage, via, languages, error? }` in the project answers above.
+
 ### Text-to-voice
 | Method | Path | Notes |
 |---|---|---|

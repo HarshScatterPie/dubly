@@ -13,6 +13,7 @@ import { rateRules } from '../lib/limits';
 import { serverRoot } from '../lib/paths';
 import { schemas, validateBody } from '../lib/validation';
 import { renderMessagePage, renderSharePage, shareCsp } from '../lib/sharePage';
+import { HttpError } from '../lib/httpError';
 
 // Public share links for a finished dub: anyone with the link can watch and download it for 24 hours, then it is dead.
 const SHARE_TTL_MS = 24 * 60 * 60 * 1000;
@@ -46,33 +47,34 @@ export async function deleteSharesForProject(projectId: string): Promise<void> {
 export const shareCreateRouter = Router();
 
 shareCreateRouter.post('/:id/share', validateBody(schemas.share), async (req, res) => {
-  const uid = req.uid!;
-  const stored = await getStoredProject(req.workspaceId!, req.params.id);
-  if (!stored) {
-    res.status(404).json({ error: 'Project not found' });
-    return;
-  }
-  const languageCode: string = req.body?.languageCode || stored.targetLanguage;
-  const captions = req.body?.captions !== false;
-  if (!projectLanguages(stored).includes(languageCode)) {
-    res.status(404).json({ error: `Project is not being dubbed into ${languageCode}` });
-    return;
-  }
+  const created = await createShareLink(req.workspaceId!, req.uid!, req.params.id, { languageCode: req.body?.languageCode, captions: req.body?.captions });
+  res.status(201).json(created);
+});
+
+/** A 24-hour public watch link for one finished language of a project. Refusals are HttpErrors. */
+export async function createShareLink(
+  workspaceId: string,
+  uid: string,
+  projectId: string,
+  opts: { languageCode?: string; captions?: boolean } = {}
+): Promise<{ token: string; shareId: string; path: string; expiresAt: string; captions: boolean }> {
+  const stored = await getStoredProject(workspaceId, projectId);
+  if (!stored) throw new HttpError(404, 'NOT_FOUND', 'Project not found');
+  const languageCode: string = opts.languageCode || stored.targetLanguage;
+  const captions = opts.captions !== false;
+  if (!projectLanguages(stored).includes(languageCode)) throw new HttpError(404, 'NOT_FOUND', `Project is not being dubbed into ${languageCode}`);
   const storagePath =
     languageCode === stored.targetLanguage
       ? stored.finalDubbedVideoStoragePath
       : stored.languageOutputs?.[languageCode]?.finalDubbedVideoStoragePath;
-  if (!storagePath) {
-    res.status(400).json({ error: `The ${getLanguageName(languageCode)} dub is not ready yet` });
-    return;
-  }
+  if (!storagePath) throw new HttpError(400, 'INVALID_REQUEST', `The ${getLanguageName(languageCode)} dub is not ready yet`);
 
   // 16 random bytes: unguessable, so the link itself is the only key to the video.
   const token = randomBytes(16).toString('base64url');
   const now = Date.now();
   const share: StoredShare = {
     uid,
-    workspaceId: req.workspaceId!,
+    workspaceId,
     projectId: stored.id,
     languageCode,
     storagePath,
@@ -83,8 +85,8 @@ shareCreateRouter.post('/:id/share', validateBody(schemas.share), async (req, re
   };
   const shareId = shareIdFor(token);
   await sharesCol().insertOne({ _id: shareId, ...share });
-  res.status(201).json({ token, shareId, path: `/api/share/${token}`, expiresAt: share.expiresAt, captions });
-});
+  return { token, shareId, path: `/api/share/${token}`, expiresAt: share.expiresAt, captions };
+}
 
 // Live links of a project, so members can see what is out there and turn links off.
 shareCreateRouter.get('/:id/shares', async (req, res) => {

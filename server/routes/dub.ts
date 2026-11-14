@@ -104,28 +104,52 @@ const dubLimit = rateLimit('dub', [
 ]);
 
 dubRouter.post('/:id/dub', refuseWhenDraining, dubLimit, validateBody(schemas.dub), async (req, res) => {
-  const uid = req.uid!;
-  const workspaceId = req.workspaceId!;
-  const projectId = req.params.id;
+  const started = await startOrConflict(res, () => startDub(req.workspaceId!, req.uid!, req.params.id, req.body || {}, req.get('Idempotency-Key') || undefined));
+  if (!started) return;
+  res.status(202).json({ status: 'processing', jobId: started.job.id });
+});
+
+export interface DubRequest {
+  voiceId?: string;
+  voiceSpeed?: number;
+  voicePitch?: number;
+  voiceEmotion?: StoredProject['voiceEmotion'];
+  speakerVoiceMap?: Record<string, string>;
+  languageVoiceMap?: Record<string, string>;
+  languageSpeakerVoiceMap?: Record<string, Record<string, string>>;
+  separateBackground?: boolean;
+  languages?: string[];
+}
+
+// A project already busy answers 409 with the job holding it, which only the route can say; every other refusal is an HttpError.
+async function startOrConflict<T>(res: Response, start: () => Promise<T>): Promise<T | null> {
+  try {
+    return await start();
+  } catch (err) {
+    if (err instanceof JobConflictError) {
+      res.status(409).json({ error: err.message, code: 'JOB_ALREADY_RUNNING', jobId: err.jobId });
+      return null;
+    }
+    throw err;
+  }
+}
+
+/**
+ * Charges and queues a dub of a translated project, as the studio's Dub button and the AI assistants' autopilot both do.
+ * Refusals are HttpErrors; a project already busy throws JobConflictError. `replayed` is true for a repeated Idempotency-Key.
+ */
+export async function startDub(workspaceId: string, uid: string, projectId: string, body: DubRequest, idempotencyKey?: string): Promise<{ job: DubJob; replayed: boolean }> {
   const stored = await getStoredProject(workspaceId, projectId);
-  if (!stored) {
-    res.status(404).json({ error: 'Project not found' });
-    return;
-  }
-  if (!stored.videoStoragePath) {
-    res.status(400).json({ error: 'Upload a video before dubbing' });
-    return;
-  }
+  if (!stored) throw new HttpError(404, 'NOT_FOUND', 'Project not found');
+  if (!stored.videoStoragePath) throw new HttpError(400, 'INVALID_REQUEST', 'Upload a video before dubbing');
   // Minutes are charged by duration, so a video whose length is unknown cannot be dubbed (it would be free).
   if (!(stored.videoDuration > 0)) {
-    res.status(400).json({ error: 'This video has no known length. Upload it again before dubbing.', code: 'VIDEO_DURATION_UNKNOWN' });
-    return;
+    throw new HttpError(400, 'VIDEO_DURATION_UNKNOWN', 'This video has no known length. Upload it again before dubbing.');
   }
   // Any one translated language is enough to start: the pipeline renders each language it
   // finds a translation for and skips the rest, rather than refusing the whole job.
   if (!projectLanguages(stored).some((code) => segmentsForLanguage(stored, code).length > 0)) {
-    res.status(400).json({ error: 'Translate the video before dubbing' });
-    return;
+    throw new HttpError(400, 'INVALID_REQUEST', 'Translate the video before dubbing');
   }
 
   const {
@@ -138,14 +162,11 @@ dubRouter.post('/:id/dub', refuseWhenDraining, dubLimit, validateBody(schemas.du
     languageSpeakerVoiceMap,
     separateBackground: sepBg,
     languages: requestedLanguages,
-  } = req.body || {};
+  } = body;
   // A project saved with a voice that no longer exists (a removed cloned voice) moves to the default voice.
   const finalVoiceId = voiceId || usableVoiceId(stored.selectedVoiceId);
   const voice = VOICES.find((v) => v.id === finalVoiceId);
-  if (!voice) {
-    res.status(400).json({ error: `Unknown voice id: ${finalVoiceId}` });
-    return;
-  }
+  if (!voice) throw new HttpError(400, 'INVALID_REQUEST', `Unknown voice id: ${finalVoiceId}`);
 
   // Voice choices are saved even if the dub is refused below; the project only becomes "processing" once every check has passed.
   await updateStoredProject(workspaceId, projectId, {
@@ -168,62 +189,53 @@ dubRouter.post('/:id/dub', refuseWhenDraining, dubLimit, validateBody(schemas.du
   if (onlyLanguages?.length) {
     const known = projectLanguages(stored);
     const unknown = onlyLanguages.filter((code) => !known.includes(code));
-    if (unknown.length) {
-      res.status(400).json({ error: `Project is not being dubbed into ${unknown.join(', ')}` });
-      return;
-    }
+    if (unknown.length) throw new HttpError(400, 'INVALID_REQUEST', `Project is not being dubbed into ${unknown.join(', ')}`);
   }
 
   // Strict monthly limit: every language rendered is a full video's worth of minutes, charged before any work starts.
   const languagesToRender = projectLanguages(stored)
     .filter((code) => !onlyLanguages?.length || onlyLanguages.includes(code))
     .filter((code) => segmentsForLanguage(stored, code).length > 0);
-  if (languagesToRender.length === 0) {
-    res.status(400).json({ error: 'Translate the video before dubbing' });
-    return;
-  }
-  if (await refuseUnvoiced(res, workspaceId, languagesToRender)) return;
-  if (refuseOversizedText(res, stored, languagesToRender)) return;
+  if (languagesToRender.length === 0) throw new HttpError(400, 'INVALID_REQUEST', 'Translate the video before dubbing');
+  await assertVoiced(workspaceId, languagesToRender);
+  assertTextFits(stored, languagesToRender);
   // Paid extras the starter switched on (and their plan allows) make each dubbed minute use more of the allowance.
   const { extras, rate } = await chargedExtras(workspaceId, uid);
   const minutesPerLanguage = (stored.videoDuration / 60) * rate;
 
-  const started = await startJobOrRefuse(
-    res,
+  const started = await startJobCharged(
     {
       workspaceId,
       projectId,
       userId: uid,
       languages: languagesToRender,
       minutes: minutesPerLanguage * languagesToRender.length,
-      idempotencyKey: req.get('Idempotency-Key') || undefined,
+      idempotencyKey,
       extras,
       sourceSeconds: stored.videoDuration,
     },
     rate
   );
-  if (!started) return;
   // The same request replayed: its job is already running (or finished), so nothing new is started.
   // Otherwise the client follows the project's progress; the job starts as soon as a process has room for it.
   if (!started.replayed) await enqueueDubJob(started.job);
-  res.status(202).json({ status: 'processing', jobId: started.job.id });
-});
+  return started;
+}
 
 // The extras a dub started now gets under the workspace plan, and how fast they make it use the allowance.
-async function chargedExtras(workspaceId: string, uid: string): Promise<{ extras: PaidExtrasChoice; rate: number }> {
+export async function chargedExtras(workspaceId: string, uid: string): Promise<{ extras: PaidExtrasChoice; rate: number }> {
   const [plan, settings] = await Promise.all([planForWorkspace(workspaceId), getSettings(uid)]);
   const extras = effectiveExtras(plan.paidExtras, settings.preferences, plan.voiceEngines);
   return { extras, rate: allowanceRate(plan.extraRates, extras) };
 }
 
 // Languages no voice the workspace can use speaks (Odia and Santali with Chirp 3 HD alone) are refused before anything is charged.
-async function refuseUnvoiced(res: Response, workspaceId: string, languageCodes: string[]): Promise<boolean> {
+async function assertVoiced(workspaceId: string, languageCodes: string[]): Promise<void> {
   const { voiceEngines } = await planForWorkspace(workspaceId);
   const unvoiced = languageCodes.filter((code) => !languageVoiced(code, voiceEngines));
-  if (unvoiced.length === 0) return false;
+  if (unvoiced.length === 0) return;
   const names = unvoiced.map(getLanguageName).join(' and ');
-  res.status(400).json({ error: `No voice can speak ${names} right now. Remove it from this project to dub the other languages.`, code: 'LANGUAGE_NOT_VOICED' });
-  return true;
+  throw new HttpError(400, 'LANGUAGE_NOT_VOICED', `No voice can speak ${names} right now. Remove it from this project to dub the other languages.`);
 }
 
 // Voices are billed per character while a dub is charged by video length, so a language may voice only so much text (see maxTextCharsFor).
@@ -232,12 +244,11 @@ export function oversizedTextLanguages(stored: StoredProject, languageCodes: str
   return languageCodes.filter((code) => segmentsForLanguage(stored, code).reduce((sum, s) => sum + s.translatedText.trim().length, 0) > limit);
 }
 
-function refuseOversizedText(res: Response, stored: StoredProject, languageCodes: string[]): boolean {
+function assertTextFits(stored: StoredProject, languageCodes: string[]): void {
   const tooLong = oversizedTextLanguages(stored, languageCodes);
-  if (tooLong.length === 0) return false;
+  if (tooLong.length === 0) return;
   const names = tooLong.map(getLanguageName).join(' and ');
-  res.status(400).json({ error: `The ${names} lines are far longer than this video can hold. Shorten them before dubbing.`, code: 'TEXT_TOO_LONG' });
-  return true;
+  throw new HttpError(400, 'TEXT_TOO_LONG', `The ${names} lines are far longer than this video can hold. Shorten them before dubbing.`);
 }
 
 export const PROJECT_CHANGED_MESSAGE = 'The video or its lines changed after this dub was started, so it was stopped and not charged. Start it again.';
@@ -258,18 +269,13 @@ export function uncoveredWork(job: Pick<DubJob, 'languages' | 'minutesReserved' 
 }
 
 // Job, project ownership and minute reservation are one transaction: a double click or a second teammate gets a 409, never a second charge.
-async function startJobOrRefuse(res: Response, input: Parameters<typeof startDubJob>[0], rate = 1): Promise<{ job: DubJob; replayed: boolean } | null> {
+async function startJobCharged(input: Parameters<typeof startDubJob>[0], rate = 1): Promise<{ job: DubJob; replayed: boolean }> {
   try {
     return await startDubJob(input);
   } catch (err) {
     if (err instanceof QuotaExceededError) {
       const extrasHint = rate > 1 ? ` Paid extras are on, so each dubbed minute uses ${rate} min; turning them off in Settings uses less.` : '';
-      res.status(403).json({ error: `${err.message}${extrasHint}`, code: 'QUOTA_EXCEEDED' });
-      return null;
-    }
-    if (err instanceof JobConflictError) {
-      res.status(409).json({ error: err.message, code: 'JOB_ALREADY_RUNNING', jobId: err.jobId });
-      return null;
+      throw new HttpError(403, 'QUOTA_EXCEEDED', `${err.message}${extrasHint}`);
     }
     throw err;
   }
@@ -277,54 +283,51 @@ async function startJobOrRefuse(res: Response, input: Parameters<typeof startDub
 
 // Re-renders one language after line edits, charging only for the lines whose fingerprint changed since its last render.
 dubRouter.post('/:id/languages/:code/retake', refuseWhenDraining, dubLimit, async (req, res) => {
-  const workspaceId = req.workspaceId!;
-  const projectId = req.params.id;
-  const languageCode = req.params.code;
+  const started = await startOrConflict(res, () =>
+    startRetake(req.workspaceId!, req.uid!, req.params.id, req.params.code, req.get('Idempotency-Key') || undefined)
+  );
+  if (!started) return;
+  res.status(202).json({ status: 'processing', jobId: started.job.id, changedLines: started.changedLines, minutes: started.minutes });
+});
+
+/** Re-renders the lines of one language that changed since its last render, charging only for those. Refusals are HttpErrors. */
+export async function startRetake(
+  workspaceId: string,
+  uid: string,
+  projectId: string,
+  languageCode: string,
+  idempotencyKey?: string
+): Promise<{ job: DubJob; replayed: boolean; changedLines: number; minutes: number }> {
   const stored = await getStoredProject(workspaceId, projectId);
-  if (!stored) {
-    res.status(404).json({ error: 'Project not found' });
-    return;
-  }
-  if (!projectLanguages(stored).includes(languageCode)) {
-    res.status(404).json({ error: `Project is not being dubbed into ${languageCode}` });
-    return;
-  }
+  if (!stored) throw new HttpError(404, 'NOT_FOUND', 'Project not found');
+  if (!projectLanguages(stored).includes(languageCode)) throw new HttpError(404, 'NOT_FOUND', `Project is not being dubbed into ${languageCode}`);
   if (!stored.videoStoragePath || !(stored.videoDuration > 0)) {
-    res.status(400).json({ error: 'This video has no known length. Upload it again before dubbing.', code: 'VIDEO_DURATION_UNKNOWN' });
-    return;
+    throw new HttpError(400, 'VIDEO_DURATION_UNKNOWN', 'This video has no known length. Upload it again before dubbing.');
   }
   const plan = retakePlan(stored, languageCode);
-  if (!plan) {
-    res.status(400).json({ error: `${getLanguageName(languageCode)} has no line-level render to update yet. Re-dub it instead.`, code: 'RETAKE_UNAVAILABLE' });
-    return;
-  }
-  if (plan.changedLineIds.length === 0) {
-    res.status(400).json({ error: `Nothing changed in ${getLanguageName(languageCode)} since its last render.`, code: 'NOTHING_TO_RETAKE' });
-    return;
-  }
-  if (await refuseUnvoiced(res, workspaceId, [languageCode])) return;
-  if (refuseOversizedText(res, stored, [languageCode])) return;
+  if (!plan) throw new HttpError(400, 'RETAKE_UNAVAILABLE', `${getLanguageName(languageCode)} has no line-level render to update yet. Re-dub it instead.`);
+  if (plan.changedLineIds.length === 0) throw new HttpError(400, 'NOTHING_TO_RETAKE', `Nothing changed in ${getLanguageName(languageCode)} since its last render.`);
+  await assertVoiced(workspaceId, [languageCode]);
+  assertTextFits(stored, [languageCode]);
 
-  const { extras, rate } = await chargedExtras(workspaceId, req.uid!);
+  const { extras, rate } = await chargedExtras(workspaceId, uid);
   const minutes = Math.round(plan.minutes * rate * 10) / 10;
-  const started = await startJobOrRefuse(
-    res,
+  const started = await startJobCharged(
     {
       workspaceId,
       projectId,
-      userId: req.uid!,
+      userId: uid,
       languages: [languageCode],
       minutes,
-      idempotencyKey: req.get('Idempotency-Key') || undefined,
+      idempotencyKey,
       extras,
       sourceSeconds: stored.videoDuration,
     },
     rate
   );
-  if (!started) return;
   if (!started.replayed) await enqueueDubJob(started.job);
-  res.status(202).json({ status: 'processing', jobId: started.job.id, changedLines: plan.changedLineIds.length, minutes });
-});
+  return { ...started, changedLines: plan.changedLineIds.length, minutes };
+}
 
 export const QUEUED_MESSAGE = 'Waiting in the queue: other dubs in this workspace are rendering. Yours starts automatically.';
 

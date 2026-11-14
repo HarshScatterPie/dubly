@@ -41,6 +41,11 @@ jobsRouter.get('/:id/jobs/:jobId', async (req, res) => {
 jobsRouter.post('/:id/jobs/:jobId/cancel', async (req, res) => {
   const job = await jobOf(req.workspaceId!, req.params.id, req.params.jobId);
   if (!job) return res.status(404).json({ error: 'Job not found' });
+  res.status(202).json(toClientJob(await cancelJob(job)));
+});
+
+/** Cancels a job as the studio's Cancel button does, returning it as it now stands. */
+export async function cancelJob(job: DubJob): Promise<DubJob> {
   if (!job.settled && (await requestCancel(job.id, 'user')) && job.status === 'queued') {
     await settleJob(job.id, {
       status: 'cancelled',
@@ -51,5 +56,5 @@ jobsRouter.post('/:id/jobs/:jobId/cancel', async (req, res) => {
       projectPatch: { status: 'failed', currentProcessingMessage: DUB_CANCELLED_MESSAGE },
     });
   }
-  res.status(202).json(toClientJob((await getJob(job.id))!));
-});
+  return (await getJob(job.id))!;
+}

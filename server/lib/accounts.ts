@@ -443,6 +443,9 @@ export async function revokeAllSessions(uid: string, keepSessionId?: string): Pr
   const result = await sessions().deleteMany({ uid, ...(keepSessionId ? { _id: { $ne: keepSessionId } } : {}) });
   // A request that read a session while the delete ran must not put it back.
   forgetSessionsOf(uid, keepSessionId);
+  // AI assistants connected over MCP (oauth.ts) are signed in as this account too: whatever ends its sessions ends those connections.
+  await col('oauthGrants').updateMany({ uid, revokedAt: { $exists: false } }, { $set: { revokedAt: new Date() } });
+  await col('oauthAccessTokens').deleteMany({ uid });
   return result.deletedCount;
 }
 

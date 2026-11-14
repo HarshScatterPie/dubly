@@ -26,6 +26,21 @@ export function routeFor(pathname: string): Route {
   return { tab: tab ?? 'not-found', projectId: null };
 }
 
+/**
+ * Pages shown on their own, without the studio around them, once the person is signed in: the consent screen an AI assistant sends
+ * them to (/connect/<request>), and the upload page it gives out for a dub (/upload/<project>). See docs/MCP.md.
+ */
+export type StandalonePage = { kind: 'connect'; requestId: string } | { kind: 'upload'; projectId: string };
+
+export function standalonePageFor(pathname: string): StandalonePage | null {
+  const path = pathname.replace(/\/+$/, '');
+  const connect = /^\/connect\/([A-Za-z0-9_-]{8,100})$/.exec(path);
+  if (connect) return { kind: 'connect', requestId: connect[1] };
+  const upload = /^\/upload\/([A-Za-z0-9_-]+)$/.exec(path);
+  if (upload) return { kind: 'upload', projectId: upload[1] };
+  return null;
+}
+
 /** The address of a screen, or null where the current one should stay (a page that was not found, a project still loading). */
 export function pathFor(tab: NavigationTab, projectId?: string | null): string | null {
   if (tab === 'workspace') return projectId ? `/projects/${projectId}` : null;

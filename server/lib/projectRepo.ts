@@ -25,7 +25,7 @@ export interface StoredLanguageOutput extends Omit<LanguageOutput, 'dubbedAudioU
 export interface StoredProject
   extends Omit<
     DubbingProject,
-    'videoUrl' | 'dubbedAudioUrl' | 'finalDubbedVideoUrl' | 'videoThumbnailUrl' | 'languageOutputs'
+    'videoUrl' | 'dubbedAudioUrl' | 'finalDubbedVideoUrl' | 'videoThumbnailUrl' | 'languageOutputs' | 'autopilot'
   > {
   ownerUid: string;
   videoStoragePath?: string;
@@ -39,6 +39,29 @@ export interface StoredProject
   // Separated stems of the current source, kept so a retake or another language skips the (slow) separation.
   stemsCache?: StemsCache;
   segmentCounts?: SegmentCounts;
+  // Set when an AI assistant asked for this dub over MCP: the server carries it from upload to finished dub by itself (autopilot.ts).
+  autopilot?: AutopilotState;
+}
+
+export type AutopilotStage = 'awaiting_upload' | 'importing' | 'analyzing' | 'translating' | 'dubbing' | 'done' | 'failed' | 'cancelled';
+
+export interface AutopilotState {
+  // True until the dub is done, failed or cancelled; only open ones are indexed and swept.
+  open: boolean;
+  stage: AutopilotStage;
+  languages: string[];
+  // A voice the assistant asked for; otherwise each language gets a voice of the main speaker's gender.
+  voiceId?: string;
+  translationStyle?: DubbingProject['translationStyle'];
+  // The member whose request it was: their settings and paid extras apply, as if they had pressed each button.
+  requestedBy: string;
+  // The assistant's own name for itself (Claude, ChatGPT…), for the studio and the status answers.
+  via: string;
+  sourceHost?: string;
+  jobId?: string;
+  error?: { code: string; message: string };
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface StemsCache {
@@ -105,6 +128,7 @@ export async function toClientProject(stored: StoredProject): Promise<DubbingPro
     videoThumbnailStoragePath,
     languageOutputs,
     stemsCache: _stems,
+    autopilot: _autopilot,
     ...rest
   } = stored;
 
@@ -115,6 +139,10 @@ export async function toClientProject(stored: StoredProject): Promise<DubbingPro
     finalDubbedVideoUrl,
     videoThumbnailUrl,
     languageOutputs: await toClientLanguageOutputs(languageOutputs),
+    // What the upload page and the studio show of a dub an assistant asked for; who asked stays on the server.
+    ...(_autopilot
+      ? { autopilot: { stage: _autopilot.stage, via: _autopilot.via, languages: _autopilot.languages, ...(_autopilot.error ? { error: _autopilot.error } : {}) } }
+      : {}),
   };
 }
 

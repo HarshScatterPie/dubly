@@ -50,8 +50,12 @@ export function isPublicAddress(ip: string): boolean {
   return false;
 }
 
-// Allows only https to an allow-listed host with no credentials or odd port, resolving only to public addresses (stops DNS pointed inward).
-export async function assertSafeDownloadUrl(rawUrl: string, allowedHosts: readonly string[], resolve: Resolver = defaultResolver): Promise<URL> {
+/** For a link a person gives (through an AI assistant): any host, still https only and still public addresses only. */
+export const ANY_PUBLIC_HOST = null;
+
+// Allows only https to an allow-listed host (or any host, with ANY_PUBLIC_HOST) with no credentials or odd port, resolving only to
+// public addresses (stops DNS pointed inward).
+export async function assertSafeDownloadUrl(rawUrl: string, allowedHosts: readonly string[] | null, resolve: Resolver = defaultResolver): Promise<URL> {
   let url: URL;
   try {
     url = new URL(rawUrl);
@@ -63,7 +67,7 @@ export async function assertSafeDownloadUrl(rawUrl: string, allowedHosts: readon
     throw new HttpError(400, 'URL_NOT_ALLOWED', 'That address is not allowed.');
   }
   const host = url.hostname.toLowerCase();
-  if (isIP(host.replace(/^\[|\]$/g, '')) || !allowedHosts.includes(host)) {
+  if (isIP(host.replace(/^\[|\]$/g, '')) || (allowedHosts !== ANY_PUBLIC_HOST && !allowedHosts.includes(host))) {
     throw new HttpError(400, 'URL_NOT_ALLOWED', 'That address is not allowed.');
   }
   const addresses = await resolve(host).catch(() => []);
@@ -97,11 +101,12 @@ function request(url: URL, signal: AbortSignal): Promise<IncomingMessage> {
   });
 }
 
-// Streams a download to disk with a byte cap and deadline, refusing redirects; a partial file is removed on failure.
+// Streams a download to disk with a byte cap and deadline; a partial file is removed on failure. Redirects are refused unless
+// `followRedirects` names how many to follow and which hosts they may lead to: each hop is checked like the first address.
 export async function streamToFile(
   url: URL | string,
   destPath: string,
-  limits: { maxBytes: number; timeoutMs: number }
+  limits: { maxBytes: number; timeoutMs: number; followRedirects?: { max: number; allowedHosts: readonly string[] | null; resolve?: Resolver } }
 ): Promise<{ bytes: number }> {
   await mkdir(path.dirname(destPath), { recursive: true });
   const controller = new AbortController();
@@ -109,10 +114,24 @@ export async function streamToFile(
   const failed = () => new HttpError(502, 'DOWNLOAD_FAILED', controller.signal.aborted ? 'The download timed out.' : 'The file could not be downloaded.');
   try {
     let res: IncomingMessage;
-    try {
-      res = await request(new URL(url), controller.signal);
-    } catch {
-      throw failed();
+    let current = new URL(url);
+    for (let hops = 0; ; hops++) {
+      try {
+        res = await request(current, controller.signal);
+      } catch {
+        throw failed();
+      }
+      const code = res.statusCode ?? 0;
+      const location = res.headers.location;
+      if (!(code >= 300 && code < 400 && location && limits.followRedirects && hops < limits.followRedirects.max)) break;
+      res.destroy();
+      let next: URL;
+      try {
+        next = new URL(location, current);
+      } catch {
+        throw new HttpError(502, 'DOWNLOAD_FAILED', 'The file could not be downloaded (a redirect went nowhere).');
+      }
+      current = await assertSafeDownloadUrl(next.toString(), limits.followRedirects.allowedHosts, limits.followRedirects.resolve);
     }
     const status = res.statusCode ?? 0;
     if (status < 200 || status >= 300) {

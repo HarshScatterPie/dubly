@@ -26,7 +26,9 @@ import { StudioMiniPlayer } from './components/StudioMiniPlayer';
 import { forgetStudioProject, recalledStudioProject, rememberStudioProject, type StudioStatus } from './lib/studioSession';
 import { projectProgress } from './lib/projectProgress';
 import { randomId } from './lib/randomId';
-import { pathFor, routeFor, tabDetails } from './lib/routes';
+import { pathFor, routeFor, standalonePageFor, tabDetails } from './lib/routes';
+import { ConnectConsent } from './components/ConnectConsent';
+import { AutopilotUpload } from './components/AutopilotUpload';
 import { allowanceRate, effectiveExtras } from './lib/planMath';
 import { DEFAULT_VOICE_ENGINES, VOICE_ENGINES } from './lib/voiceEngines';
 import { DEFAULT_PREFERENCES } from './data/preferences';
@@ -596,6 +598,11 @@ export default function App() {
   if (!user) {
     return <Login />;
   }
+
+  // An AI assistant's consent screen or upload page: shown on its own as soon as the person is signed in (they keep the address).
+  const standalone = standalonePageFor(window.location.pathname);
+  if (standalone?.kind === 'connect') return <ConnectConsent requestId={standalone.requestId} onSignOut={() => void signOut()} />;
+  if (standalone?.kind === 'upload') return <AutopilotUpload projectId={standalone.projectId} />;
 
   if (booting) {
     return <BrandSplash label={hasPendingInvite() ? 'Opening your invitation…' : 'Loading your workspace…'} />;

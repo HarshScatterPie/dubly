@@ -81,6 +81,9 @@ What makes a line sound performed rather than read:
 
 After rendering, every line records a `renderKey` (a fingerprint of its text, delivery, voice and voice settings) and its review flags. A **retake** is an ordinary dub job for one language whose reserved minutes cover only the lines whose fingerprint no longer matches; the TTS cache makes the unchanged lines free to re-voice.
 
+### Dubs asked for by AI assistants (MCP)
+`/mcp` (`routes/mcp.ts`, tools in `server/mcp/tools.ts`) lets Claude, ChatGPT, Gemini CLI and other MCP clients dub for a member who approved them through Dubly's own OAuth server (`lib/oauth.ts`, `routes/oauth.ts`). The tools call the same services the studio's routes do (`startTranscription`, `translateProject`, `startDub`, `startRetake`, `createShareLink`), so every check and charge is the studio's. `dub_video` starts the **autopilot** (`lib/autopilot.ts`): the project's `autopilot` state moves through upload → analysis job → translation → dub job by compare-and-set, under a lease, resumed by the next event or the once-a-minute sweep. See [MCP.md](MCP.md).
+
 ### Transcription pipeline (per job)
 Wait for a heavy slot → download → extract 16 kHz audio → Gemini STT in chunks → remove hallucinated filler → VAD alignment → optional CTC word timing (time-boxed) → speakers → settle, with the transcript applied atomically.
 

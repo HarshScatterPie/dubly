@@ -142,4 +142,9 @@ export const rateRules = {
   allPerIp: hotRule('ALL_PER_IP_MINUTE', 3000, 60 * 1000),
   // Quota-increase requests email the team, so a few a day per person is plenty.
   quotaRequestPerUser: rule('QUOTA_REQUEST_PER_DAY', 5, 24 * HOUR),
+  // OAuth for AI assistants (docs/MCP.md), per caller address. Hosted assistants call from a few shared addresses of their own
+  // (every Claude.ai user comes from Anthropic's range), so these allow for many people connecting through one address.
+  oauthRegisterPerIp: rule('OAUTH_REGISTER_PER_HOUR', 300, HOUR),
+  oauthAuthorizePerIp: rule('OAUTH_AUTHORIZE_PER_HOUR', 120, HOUR),
+  oauthTokenPerIp: rule('OAUTH_TOKEN_PER_MINUTE', 300, 60 * 1000),
 };

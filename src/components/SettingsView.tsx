@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   Bell,
   BookA,
+  Bot,
   Camera,
   Check,
   KeyRound,
@@ -42,6 +43,7 @@ import type { WorkspaceInfo } from '../services/workspaceService';
 import { apiGet } from '../lib/apiClient';
 import { loadDevicePrefs, notificationsSupported, notifyWorkDone, saveDevicePrefs, type DevicePrefs } from '../lib/devicePrefs';
 import { ConfirmDialog } from './ConfirmDialog';
+import { AssistantsPanel } from './AssistantsPanel';
 
 interface SettingsViewProps {
   preferences: UserPreferences | null;
@@ -58,6 +60,7 @@ interface SettingsViewProps {
 
 const SECTIONS = [
   { id: 'account', label: 'Account & security', Icon: UserRound },
+  { id: 'assistants', label: 'AI assistants (MCP)', Icon: Bot },
   { id: 'dubbing', label: 'Dubbing defaults', Icon: Languages },
   { id: 'voice', label: 'Voice', Icon: Mic },
   { id: 'render', label: 'Rendering & export', Icon: Clapperboard },
@@ -443,6 +446,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ preferences, onPrefe
                 <ShieldCheck className="w-3.5 h-3.5" /> Sign out everywhere
               </button>
             </Row>
+          </Section>
+
+          {/* AI assistants over MCP */}
+          <Section id="assistants" title="AI assistants (MCP)" subtitle="Dub videos by asking Claude, ChatGPT, Gemini or any MCP app" Icon={Bot}>
+            <AssistantsPanel onShowToast={onShowToast} />
           </Section>
 
           {/* Dubbing defaults */}

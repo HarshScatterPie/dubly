@@ -27,7 +27,7 @@ import {
 } from '../lib/projectRepo';
 import { extractAudioForStt, extractThumbnail, probeMedia } from '../lib/ffmpeg';
 import { validateMedia } from '../lib/mediaValidation';
-import { assertSafeDownloadUrl, streamToFile } from '../lib/safeDownload';
+import { ANY_PUBLIC_HOST, assertSafeDownloadUrl, streamToFile } from '../lib/safeDownload';
 import { refuseWhenDraining } from '../lib/lifecycle';
 import { rateLimit } from '../lib/rateLimit';
 import { limits, maxTextCharsFor, rateRules } from '../lib/limits';
@@ -149,14 +149,12 @@ async function requireProject(workspaceId: string, id: string) {
 }
 
 // Analysis and translation are paid model calls, so they need minutes enough to dub the video once (see assertMinutesToDub).
-async function refuseWithoutMinutesToDub(res: Response, workspaceId: string, stored: StoredProject): Promise<boolean> {
+async function assertMinutesToAnalyze(workspaceId: string, stored: StoredProject): Promise<void> {
   try {
     await assertMinutesToDub(workspaceId, stored.videoDuration);
-    return false;
   } catch (err) {
-    if (!(err instanceof QuotaExceededError)) throw err;
-    res.status(403).json({ error: err.message, code: 'QUOTA_EXCEEDED' });
-    return true;
+    if (err instanceof QuotaExceededError) throw new HttpError(403, 'QUOTA_EXCEEDED', err.message);
+    throw err;
   }
 }
 
@@ -302,7 +300,7 @@ async function ingestSourceVideo(workspaceId: string, projectId: string, localVi
   const faceScan = await Promise.race([faceScanning, new Promise<null>((resolve) => setTimeout(() => resolve(null), FACE_SCAN_GRACE_MS).unref())]);
 
   invalidateStorageUsage(workspaceId);
-  return updateStoredProject(workspaceId, projectId, {
+  const updated = await updateStoredProject(workspaceId, projectId, {
     videoStoragePath: storagePath,
     videoThumbnailStoragePath,
     videoFileName: fileName,
@@ -313,9 +311,53 @@ async function ingestSourceVideo(workspaceId: string, projectId: string, localVi
     // A new video's faces replace the old one's; an unscanned one clears them so the studio asks again.
     faceScan: faceScan ?? (DELETE_FIELD as unknown as undefined),
   });
+  // A dub an AI assistant asked for was waiting for this video, however it arrived (upload page, studio, link): it carries on now.
+  // Loaded on use: the autopilot calls back into this module.
+  if (updated.autopilot?.open) {
+    void import('../lib/autopilot')
+      .then((m) => m.advanceAutopilot(workspaceId, projectId))
+      .catch((err) => log.error('autopilot_wake_failed', err, { projectId }));
+  }
+  return updated;
 }
 
 const FACE_SCAN_GRACE_MS = 20_000;
+// A video named by a link is fetched by the server; a slow host gets this long for up to MAX_SOURCE_VIDEO_BYTES.
+const URL_DOWNLOAD_TIMEOUT_MS = 15 * 60 * 1000;
+
+function fileNameFromUrl(url: URL): string {
+  let last = '';
+  try {
+    last = decodeURIComponent(url.pathname.split('/').filter(Boolean).pop() || '');
+  } catch {
+    // A malformed escape: the generic name below.
+  }
+  const clean = last.replace(/[^\p{L}\p{N} ._()-]/gu, '_').slice(0, 200);
+  return clean && /\.[A-Za-z0-9]{2,5}$/.test(clean) ? clean : `${clean || 'video'}.mp4`;
+}
+
+/**
+ * Fetches a video from a link a person gave (through an AI assistant) and makes it the project's source. Any public https host,
+ * redirects followed and each one checked; the file is judged by its content, like an upload. Refusals are HttpErrors.
+ */
+export async function importVideoFromUrl(workspaceId: string, projectId: string, rawUrl: string): Promise<StoredProject> {
+  if (!(await requireProject(workspaceId, projectId))) throw new HttpError(404, 'NOT_FOUND', 'Project not found');
+  const url = await assertSafeDownloadUrl(rawUrl, ANY_PUBLIC_HOST);
+  await mkdir(uploadDir, { recursive: true });
+  const localPath = path.join(uploadDir, `${randomUUID()}.mp4`);
+  try {
+    const { bytes } = await streamToFile(url, localPath, {
+      maxBytes: MAX_SOURCE_VIDEO_BYTES,
+      timeoutMs: URL_DOWNLOAD_TIMEOUT_MS,
+      followRedirects: { max: 5, allowedHosts: ANY_PUBLIC_HOST },
+    });
+    if (bytes === 0) throw new HttpError(400, 'EMPTY_FILE', 'That file is empty.');
+    await assertStorageAvailable(workspaceId, bytes);
+    return await ingestSourceVideo(workspaceId, projectId, localPath, fileNameFromUrl(url), bytes);
+  } finally {
+    await rm(localPath, { force: true });
+  }
+}
 
 // Scans a project's video for faces (projects uploaded before scanning existed, or whose scan timed out); cached on the project.
 projectsRouter.post('/:id/face-scan', rateLimit('face-scan', [['user', rateRules.uploadPerUser]]), async (req, res) => {
@@ -473,21 +515,31 @@ export interface TranscriptionOutcome {
   result: { detectedLanguage: string; removedSegments: number; sanitizeNote: string; missingParts?: { start: number; end: number }[] };
 }
 
+export type TranscriptionRun = Awaited<ReturnType<typeof runTranscribeJob>>;
+
+/**
+ * Starts analyzing a project's video as a job and returns it with the run, which resolves (never rejects) once the job settles.
+ * Refusals are HttpErrors; a project already busy throws JobConflictError. Shared by the route and the AI assistants' autopilot.
+ */
+export async function startTranscription(workspaceId: string, uid: string, projectId: string): Promise<{ job: DubJob; run: Promise<TranscriptionRun> }> {
+  const stored = await requireProject(workspaceId, projectId);
+  if (!stored) throw new HttpError(404, 'NOT_FOUND', 'Project not found');
+  if (!stored.videoStoragePath) throw new HttpError(400, 'INVALID_REQUEST', 'Upload a video before analyzing');
+  await assertMinutesToAnalyze(workspaceId, stored);
+  const job = await startTranscribeJob({ workspaceId, projectId, userId: uid });
+  return { job, run: trackBackgroundWork(runTranscribeJob(job, stored)) };
+}
+
 // Analyzes the video as a job: `Prefer: respond-async` gets 202 and a job id to poll, otherwise the request waits and answers as before.
 projectsRouter.post('/:id/transcribe', refuseWhenDraining, transcribeLimit, async (req, res) => {
-  const stored = await requireProject(req.workspaceId!, req.params.id);
-  if (!stored) return res.status(404).json({ error: 'Project not found' });
-  if (!stored.videoStoragePath) return res.status(400).json({ error: 'Upload a video before analyzing' });
-  if (await refuseWithoutMinutesToDub(res, req.workspaceId!, stored)) return;
-
   let job: DubJob;
+  let run: Promise<TranscriptionRun>;
   try {
-    job = await startTranscribeJob({ workspaceId: req.workspaceId!, projectId: req.params.id, userId: req.uid! });
+    ({ job, run } = await startTranscription(req.workspaceId!, req.uid!, req.params.id));
   } catch (err) {
     if (err instanceof JobConflictError) return res.status(409).json({ error: err.message, code: 'JOB_ALREADY_RUNNING', jobId: err.jobId });
     throw err;
   }
-  const run = trackBackgroundWork(runTranscribeJob(job, stored));
 
   if (/respond-async/i.test(req.get('Prefer') || '')) {
     res.setHeader('Preference-Applied', 'respond-async');
@@ -678,23 +730,43 @@ const translateLimit = rateLimit('translate', [
 ]);
 
 projectsRouter.post('/:id/translate', translateLimit, validateBody(schemas.translate), async (req, res) => {
-  const stored = await requireProject(req.workspaceId!, req.params.id);
-  if (!stored) return res.status(404).json({ error: 'Project not found' });
+  try {
+    const updated = await translateProject(req.workspaceId!, req.uid!, req.params.id, req.body || {});
+    res.json(withRetakeInfo(await toClientProject(updated), updated));
+  } catch (err) {
+    if (err instanceof HttpError) throw err;
+    log.error('translate_failed', err, { projectId: req.params.id });
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
 
-  const { style, adaptExpressions } = req.body || {};
+export interface TranslateRequest {
+  style?: StoredProject['translationStyle'];
+  adaptExpressions?: boolean;
+  targetLanguageCode?: string;
+  targetLanguageCodes?: string[];
+  regenerate?: boolean;
+}
+
+/** Translates a project's transcript into its target languages (reusing translations it already has). Refusals are HttpErrors. */
+export async function translateProject(workspaceId: string, uid: string, projectId: string, body: TranslateRequest): Promise<StoredProject> {
+  const stored = await requireProject(workspaceId, projectId);
+  if (!stored) throw new HttpError(404, 'NOT_FOUND', 'Project not found');
+
+  const { style, adaptExpressions } = body;
   const finalStyle = style || stored.translationStyle;
   const finalAdapt = adaptExpressions ?? stored.adaptExpressions;
 
-  const resolved = resolveTargetLanguages(req.body || {}, stored.targetLanguage);
-  if ('error' in resolved) return res.status(400).json({ error: resolved.error });
+  const resolved = resolveTargetLanguages(body as Record<string, unknown>, stored.targetLanguage);
+  if ('error' in resolved) throw new HttpError(400, 'INVALID_REQUEST', resolved.error);
   const targets = resolved.languages;
 
   if (!stored.transcriptSegments?.length) {
-    return res.status(400).json({ error: 'Analyze the video before translating' });
+    throw new HttpError(400, 'INVALID_REQUEST', 'Analyze the video before translating');
   }
 
-  try {
-    const [settings, glossary] = await Promise.all([getSettings(req.uid!), getGlossary(req.workspaceId!)]);
+  {
+    const [settings, glossary] = await Promise.all([getSettings(uid), getGlossary(workspaceId)]);
     // Some STT chunks (e.g. a silent lead-in) come back with empty text — sending those
     // to translation is meaningless. Skip them; they map to an empty translation.
     const translatable = stored.transcriptSegments.filter((s) => s.text.trim().length > 0);
@@ -712,16 +784,16 @@ projectsRouter.post('/:id/translate', translateLimit, validateBody(schemas.trans
     // already exist — so a language that is already translated is reused unless the user
     // explicitly asked to regenerate, or the style/adaptation settings changed under it.
     const settingsChanged = finalStyle !== stored.translationStyle || finalAdapt !== stored.adaptExpressions;
-    const regenerate = Boolean(req.body?.regenerate) || settingsChanged;
+    const regenerate = Boolean(body.regenerate) || settingsChanged;
 
     // Only a request that asks the model for something is checked; reusing translations that already exist costs nothing.
     if (sourceLines.length > 0 && targets.some((code) => regenerate || segmentsForLanguage(stored, code).length === 0)) {
       // The transcript can be edited, and translation is billed by its text, so it may hold no more than its video could voice.
       const sourceChars = translatable.reduce((sum, s) => sum + s.text.trim().length, 0);
       if (sourceChars > maxTextCharsFor(stored.videoDuration)) {
-        return res.status(400).json({ error: 'The transcript is far longer than this video can hold. Shorten it before translating.', code: 'TEXT_TOO_LONG' });
+        throw new HttpError(400, 'TEXT_TOO_LONG', 'The transcript is far longer than this video can hold. Shorten it before translating.');
       }
-      if (await refuseWithoutMinutesToDub(res, req.workspaceId!, stored)) return;
+      await assertMinutesToAnalyze(workspaceId, stored);
     }
 
     const perLanguage = await mapWithConcurrency(targets, TRANSLATE_CONCURRENCY, async (languageCode) => {
@@ -783,7 +855,7 @@ projectsRouter.post('/:id/translate', translateLimit, validateBody(schemas.trans
     const keepPrimary = finishedLanguages.includes(stored.targetLanguage);
     const primaryCode = keepPrimary ? stored.targetLanguage : primary.languageCode;
 
-    const updated = await updateStoredProject(req.workspaceId!, req.params.id, {
+    return updateStoredProject(workspaceId, projectId, {
       targetLanguage: primaryCode,
       targetLanguages: keepPrimary
         ? [stored.targetLanguage, ...finishedLanguages.filter((c) => c !== stored.targetLanguage), ...targets]
@@ -794,12 +866,8 @@ projectsRouter.post('/:id/translate', translateLimit, validateBody(schemas.trans
       localizedSegments: keepPrimary ? segmentsForLanguage(stored, primaryCode) : primary.segments,
       currentStep: 'localize',
     });
-    res.json(withRetakeInfo(await toClientProject(updated), updated));
-  } catch (err) {
-    log.error('translate_failed', err, { projectId: req.params.id });
-    res.status(500).json({ error: (err as Error).message });
   }
-});
+}
 
 /**
  * Saves a hand-edited translation for one language.
@@ -809,19 +877,23 @@ projectsRouter.post('/:id/translate', translateLimit, validateBody(schemas.trans
  * storage paths, which a client must not be able to overwrite by patching the whole map.
  */
 projectsRouter.patch('/:id/languages/:code/segments', validateBody(schemas.patchLanguageSegments), async (req, res) => {
-  const stored = await requireProject(req.workspaceId!, req.params.id);
-  if (!stored) return res.status(404).json({ error: 'Project not found' });
-
-  const languageCode = req.params.code;
   if (!Array.isArray(req.body?.localizedSegments)) return res.status(400).json({ error: 'localizedSegments must be an array' });
+  const updated = await saveLanguageLines(req.workspaceId!, req.params.id, req.params.code, req.body.localizedSegments as LocalizedSegment[]);
+  res.json(withRetakeInfo(await toClientProject(updated), updated));
+});
+
+/** Saves one language's edited lines, as the studio and the AI assistants' edit tool both do. Refusals are HttpErrors. */
+export async function saveLanguageLines(workspaceId: string, projectId: string, languageCode: string, lines: LocalizedSegment[]): Promise<StoredProject> {
+  const stored = await requireProject(workspaceId, projectId);
+  if (!stored) throw new HttpError(404, 'NOT_FOUND', 'Project not found');
   if (!projectLanguages(stored).includes(languageCode)) {
-    return res.status(404).json({ error: `Project is not being dubbed into ${languageCode}` });
+    throw new HttpError(404, 'NOT_FOUND', `Project is not being dubbed into ${languageCode}`);
   }
   // Fingerprints and render flags stay the server's; text flags are recomputed for what was saved.
-  const segments = reconcileSavedSegments(req.body.localizedSegments as LocalizedSegment[], segmentsForLanguage(stored, languageCode), {
+  const segments = reconcileSavedSegments(lines, segmentsForLanguage(stored, languageCode), {
     languageCode,
     sourceLanguageCode: stored.sourceLanguage,
-    glossary: await getGlossary(req.workspaceId!),
+    glossary: await getGlossary(workspaceId),
   });
 
   const patch: Partial<StoredProject> = {
@@ -838,6 +910,5 @@ projectsRouter.patch('/:id/languages/:code/segments', validateBody(schemas.patch
   };
   if (languageCode === stored.targetLanguage) patch.localizedSegments = segments;
 
-  const updated = await updateStoredProject(req.workspaceId!, req.params.id, patch);
-  res.json(withRetakeInfo(await toClientProject(updated), updated));
-});
+  return updateStoredProject(workspaceId, projectId, patch);
+}

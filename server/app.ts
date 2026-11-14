@@ -27,6 +27,11 @@ import { inviteSignupRouter, invitesRouter, workspaceRouter } from './routes/wor
 import { jobsRouter } from './routes/jobs';
 import { authRouter } from './routes/auth';
 import { mediaRouter } from './routes/media';
+import { oauthApiRouter, oauthPublicRouter } from './routes/oauth';
+import { mcpRouter } from './routes/mcp';
+
+// Called with bearer tokens by AI assistants, from any site (see the CORS setup in createApp).
+const OPEN_CORS_PATH = /^\/(mcp\/?$|oauth\/(register|token|revoke)$|\.well-known\/)/;
 
 declare global {
   // eslint-disable-next-line @typescript-eslint/no-namespace
@@ -110,7 +115,7 @@ export function redactUrl(url: string): string {
   return url
     .replace(/(\/api\/share\/)[^/?#]+/, '$1[redacted]')
     .replace(/(\/api\/media\/)[^?#]*(\?[^#]*)?/, '$1[redacted]')
-    .replace(/([?&](?:invite|verify|reset|magic|token)=)[^&#]+/g, '$1[redacted]');
+    .replace(/([?&](?:invite|verify|reset|magic|token|code|state)=)[^&#]+/g, '$1[redacted]');
 }
 
 export function createApp(options: { serveFrontend?: boolean; logRequests?: boolean } = {}): express.Express {
@@ -141,8 +146,11 @@ export function createApp(options: { serveFrontend?: boolean; logRequests?: bool
   // JSON, scripts and styles shrink to a fraction on the wire; the server's own egress is billed, and a project with its transcript is large.
   app.use(compression());
   app.use(securityHeaders);
-  // Only Dubly's own pages may call the API from a browser, with the session cookie.
-  app.use(cors({ origin: env.webOrigin, credentials: true }));
+  // Only Dubly's own pages may call the API from a browser, with the session cookie. The MCP endpoint and the OAuth endpoints AI
+  // assistants use take bearer tokens and never cookies, so any site may call them (browser-based MCP clients do).
+  const appCors = cors({ origin: env.webOrigin, credentials: true });
+  const openCors = cors({ origin: '*', credentials: false, exposedHeaders: ['WWW-Authenticate', 'Mcp-Session-Id', 'Mcp-Protocol-Version'] });
+  app.use((req, res, next) => (OPEN_CORS_PATH.test(req.path) ? openCors : appCors)(req, res, next));
   // A flat ceiling per caller address on every request, before any work is done; the per-route and per-user limits sit on top of it.
   // The address is the visitor's own also behind the Cloudflare front door (clientIp), with IPv6 grouped by /56 so one host cannot rotate.
   app.use(
@@ -172,6 +180,12 @@ export function createApp(options: { serveFrontend?: boolean; logRequests?: bool
     const database = await pingMongo();
     res.status(database ? 200 : 503).json({ ok: database, database });
   });
+
+  // AI assistants (Claude, ChatGPT, Gemini…) over MCP, signed in with OAuth (docs/MCP.md): discovery, registration, tokens, the
+  // MCP endpoint itself, and the consent screen's API and connected-apps list for signed-in members.
+  app.use(oauthPublicRouter);
+  app.use('/mcp', mcpRouter);
+  app.use('/api/oauth', requireAuth, requireWorkspace, oauthApiRouter);
 
   // Sign-up, sign-in and account links (public; each route decides what needs a session).
   app.use('/api/auth', authRouter);

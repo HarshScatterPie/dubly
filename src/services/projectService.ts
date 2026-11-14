@@ -37,13 +37,15 @@ export class ProjectService {
   }
 
   /** One request for a small file; a large one goes in chunks, so no request is too big for the front door and a dropped connection costs one chunk. */
-  public async uploadVideo(projectId: string, file: File): Promise<DubbingProject> {
+  // `onProgress` gets the share of a chunked upload sent so far (0 to 1); a small file goes in one request and reports none.
+  public async uploadVideo(projectId: string, file: File, onProgress?: (fraction: number) => void): Promise<DubbingProject> {
     if (file.size <= SINGLE_REQUEST_UPLOAD_BYTES) return apiUpload<DubbingProject>(`/api/projects/${projectId}/upload`, file);
 
     const base = `/api/projects/${projectId}/uploads`;
     const { uploadId, chunkBytes } = await apiPost<{ uploadId: string; chunkBytes: number }>(base, { fileName: file.name, size: file.size, contentType: file.type });
     const count = Math.ceil(file.size / chunkBytes);
     let next = 0;
+    let sent = 0;
     const sendChunks = async () => {
       while (next < count) {
         const index = next++;
@@ -51,6 +53,7 @@ export class ProjectService {
         for (let attempt = 1; ; attempt++) {
           try {
             await apiPutBytes(`${base}/${uploadId}/chunks/${index}`, chunk);
+            onProgress?.(++sent / count);
             break;
           } catch (err) {
             if (attempt >= CHUNK_ATTEMPTS) throw err;

@@ -79,6 +79,7 @@ Production is that container, on the office PC, behind `https://dubly.scatterpie
 |---|---|
 | [ARCHITECTURE](docs/ARCHITECTURE.md) | Components, request and job flow, module map |
 | [API](docs/API.md) | Every endpoint, error format, limits |
+| [MCP](docs/MCP.md) | Dubbing from Claude, ChatGPT, Gemini and other AI assistants: connecting, tools, OAuth, the autopilot |
 | [DATABASE](docs/DATABASE.md) | Project layout, transactions, indexes, retention |
 | [MONGODB](docs/MONGODB.md) | MongoDB setup, users, Compass, collections, files, backups |
 | [SECURITY](docs/SECURITY.md) | Auth, tenancy, uploads, secrets and rotation, privacy |

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { clearBootCaches } from '../lib/bootCache';
 import { ApiError, SESSION_ENDED_EVENT, authFetch } from '../lib/apiClient';
 
@@ -104,6 +104,54 @@ async function post<T>(path: string, body?: unknown): Promise<T> {
   return authFetch<T>(path, { method: 'POST', body });
 }
 
+interface InitialAuthResult {
+  user: AuthUser | null;
+  resetToken: string | null;
+  magicCode: MagicCode | null;
+  notice: string | null;
+}
+
+// Consumes one-time email link parameters once and resolves the initial session/link state.
+// Held in a ref across React StrictMode's dev unmount/remount so the link token is neither stripped nor spent and discarded.
+async function resolveInitialAuth(): Promise<InitialAuthResult> {
+  const verify = takeParam('verify');
+  const reset = takeParam('reset');
+  const magic = takeParam('magic');
+  let magicCode: MagicCode | null = null;
+  let notice: string | null = null;
+
+  if (magic) {
+    try {
+      const opened = await post<{ user?: ServerUser; status?: 'code'; code?: string; requestedFrom?: { device: string; location: string | null; at: string } }>(
+        '/api/auth/magic/open',
+        { token: magic }
+      );
+      if (opened.user) {
+        return { user: toAuthUser(opened.user), resetToken: reset, magicCode: null, notice: null };
+      }
+      if (opened.code && opened.requestedFrom) magicCode = { code: opened.code, ...opened.requestedFrom };
+    } catch (err) {
+      notice = friendlyAuthError(err);
+    }
+  }
+
+  if (verify) {
+    try {
+      const { user: verified } = await post<{ user: ServerUser }>('/api/auth/verify-email', { token: verify });
+      return { user: toAuthUser(verified), resetToken: reset, magicCode, notice: null };
+    } catch (err) {
+      notice = friendlyAuthError(err);
+    }
+  }
+
+  try {
+    const { user: current } = await authFetch<{ user: ServerUser }>('/api/auth/me');
+    return { user: toAuthUser(current), resetToken: reset, magicCode, notice };
+  } catch {
+    return { user: null, resetToken: reset, magicCode, notice };
+  }
+}
+
 const AuthContext = createContext<AuthContextValue | null>(null);
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -115,52 +163,22 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [resetToken, setResetToken] = useState<string | null>(null);
   const [magicAttempt, setMagicAttempt] = useState<MagicAttempt | null>(null);
   const [magicCode, setMagicCode] = useState<MagicCode | null>(null);
+  const bootRef = useRef<Promise<InitialAuthResult> | null>(null);
 
   // On load: finish an emailed link if the page was opened from one, otherwise ask the server whether this browser has a session.
   useEffect(() => {
+    if (!bootRef.current) {
+      bootRef.current = resolveInitialAuth();
+    }
     let cancelled = false;
-    (async () => {
-      const verify = takeParam('verify');
-      const reset = takeParam('reset');
-      const magic = takeParam('magic');
-      if (reset) setResetToken(reset);
-      try {
-        if (magic) {
-          try {
-            const opened = await post<{ user?: ServerUser; status?: 'code'; code?: string; requestedFrom?: { device: string; location: string | null; at: string } }>(
-              '/api/auth/magic/open',
-              { token: magic }
-            );
-            if (cancelled) return;
-            if (opened.user) {
-              setUser(toAuthUser(opened.user));
-              return;
-            }
-            if (opened.code && opened.requestedFrom) setMagicCode({ code: opened.code, ...opened.requestedFrom });
-          } catch (err) {
-            if (!cancelled) setNotice(friendlyAuthError(err));
-          }
-        }
-        if (verify) {
-          try {
-            const { user: verified } = await post<{ user: ServerUser }>('/api/auth/verify-email', { token: verify });
-            if (!cancelled) {
-              setUser(toAuthUser(verified));
-              setNotice(null);
-            }
-            return;
-          } catch (err) {
-            if (!cancelled) setNotice(friendlyAuthError(err));
-          }
-        }
-        const { user: current } = await authFetch<{ user: ServerUser }>('/api/auth/me');
-        if (!cancelled) setUser(toAuthUser(current));
-      } catch {
-        if (!cancelled) setUser(null);
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    })();
+    void bootRef.current.then((res) => {
+      if (cancelled) return;
+      if (res.resetToken) setResetToken(res.resetToken);
+      if (res.notice) setNotice(res.notice);
+      if (res.magicCode) setMagicCode(res.magicCode);
+      setUser(res.user);
+      setLoading(false);
+    });
     return () => {
       cancelled = true;
     };

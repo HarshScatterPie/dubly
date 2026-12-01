@@ -14,6 +14,8 @@ export const env = {
   newWorkspacePlan: process.env.NEW_WORKSPACE_PLAN || 'free',
   // Where quota-increase requests from the Usage page are emailed; empty means the SMTP account itself. They are stored in MongoDB either way.
   quotaRequestTo: process.env.QUOTA_REQUEST_TO || '',
+  // `vertex` (the default): Vertex AI on the service account; `gemini-api`: Gemini Developer API using GEMINI_API_KEY.
+  aiProvider: (process.env.AI_PROVIDER === 'gemini-api' ? 'gemini-api' : 'vertex') as 'vertex' | 'gemini-api',
   vertexProjectId: process.env.VERTEX_PROJECT_ID || '',
   // Gemini 3.x is only served from the `global` endpoint; regional ones like us-central1 404.
   vertexGeminiLocation: process.env.VERTEX_GEMINI_LOCATION || 'global',

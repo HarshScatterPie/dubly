@@ -62,21 +62,32 @@ export interface TranscriptWindow {
 
 let client: GoogleGenAI | null = null;
 
+function useGeminiApi(): boolean {
+  return env.aiProvider === 'gemini-api';
+}
+
 export function isVertexConfigured(): boolean {
+  if (useGeminiApi()) return Boolean(env.geminiApiKey);
   return Boolean(env.vertexProjectId) && hasGoogleCredentials();
 }
 
 function getClient(): GoogleGenAI {
   if (!client) {
     if (!isVertexConfigured()) {
-      throw new Error('Vertex AI is not configured (set VERTEX_PROJECT_ID, and provide gcp-service-account.json or CREDENTIALS_MODE=adc)');
+      throw new Error(
+        useGeminiApi()
+          ? 'Gemini API is not configured (set GEMINI_API_KEY)'
+          : 'Vertex AI is not configured (set VERTEX_PROJECT_ID, and provide gcp-service-account.json or CREDENTIALS_MODE=adc)'
+      );
     }
-    client = new GoogleGenAI({
-      vertexai: true,
-      project: env.vertexProjectId,
-      location: env.vertexGeminiLocation,
-      googleAuthOptions: useAdc ? {} : { keyFile: gcpServiceAccountPath },
-    });
+    client = useGeminiApi()
+      ? new GoogleGenAI({ apiKey: env.geminiApiKey })
+      : new GoogleGenAI({
+          vertexai: true,
+          project: env.vertexProjectId,
+          location: env.vertexGeminiLocation,
+          googleAuthOptions: useAdc ? {} : { keyFile: gcpServiceAccountPath },
+        });
   }
   return client;
 }

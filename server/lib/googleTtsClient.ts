@@ -86,6 +86,7 @@ async function voicesForLanguage(bcp47: string): Promise<{ languageCode: string;
 
 // Whether Chirp3-HD itself speaks this language; most regional languages and dialects it does not.
 export async function hasChirpVoice(bcp47: string): Promise<boolean> {
+  if (!isGoogleTtsConfigured()) return false;
   return (await voicesForLanguage(bcp47)).voices.some((v) => (v.name || '').includes('Chirp3-HD'));
 }
 
@@ -122,6 +123,7 @@ async function resolveVoice(
 
 // Whether Cloud TTS has any voice at all for the language; with none, only a Gemini voice can speak it.
 async function hasAnyVoice(bcp47: string): Promise<boolean> {
+  if (!isGoogleTtsConfigured()) return false;
   return (await voicesForLanguage(bcp47)).voices.length > 0;
 }
 
@@ -321,6 +323,7 @@ export async function googleSynthesizeSpeech(
     let quotaError: unknown = null;
     for (const model of onlyGemini ? route.gemini : usableGeminiTtsModels(route, bcp47)) {
       const cloud = servedByCloudTts(model);
+      if (cloud && !isGoogleTtsConfigured()) continue;
       const locale = cloud ? cloudGeminiLocale(bcp47, chirpFallbackBcp47) : bcp47;
       if (!locale || (cloud && !fitsCloudGemini(text, style))) continue;
       try {

@@ -82,7 +82,7 @@ export async function routeTranscribe(
   onChunkDone?: (done: number, total: number, language: string) => void | Promise<void>
 ): Promise<{ provider: 'vertex'; language: string; segments: TranscriptSegment[]; speakers: Record<string, SpeakerProfile>; windows?: TranscriptWindow[] }> {
   if (!isVertexConfigured()) {
-    throw new Error('No speech-to-text provider is configured (set VERTEX_PROJECT_ID and provide gcp-service-account.json).');
+    throw new Error('No speech-to-text provider is configured (set GEMINI_API_KEY with AI_PROVIDER=gemini-api, or set VERTEX_PROJECT_ID and provide gcp-service-account.json).');
   }
   const result = await vertexTranscribe(filePath, onChunkDone);
   return { provider: 'vertex', language: result.language, segments: toTranscriptSegments(result.segments), speakers: result.speakers ?? {}, windows: result.windows };
@@ -98,7 +98,7 @@ export async function routeTranslateSegments(
   context: TranslationContext = {}
 ): Promise<{ provider: 'vertex'; translations: Record<string, string> }> {
   if (!isVertexConfigured()) {
-    throw new Error('No translation provider is configured (set VERTEX_PROJECT_ID and provide gcp-service-account.json).');
+    throw new Error('No translation provider is configured (set GEMINI_API_KEY with AI_PROVIDER=gemini-api, or set VERTEX_PROJECT_ID and provide gcp-service-account.json).');
   }
   const targetLanguageName = getLanguageName(targetLanguageCode);
   const translations = await vertexTranslateSegments(segments, targetLanguageCode, targetLanguageName, style, adaptExpressions, glossary, context);
